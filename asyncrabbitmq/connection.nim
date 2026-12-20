@@ -31,7 +31,7 @@ type
     frameMax: uint32
     heartbeat: uint16
     channels: Table[uint16, AMQPChannel]
-    timeout: int
+    connectTimeout: int
     consumer: Future[void]
     heartbeater: Future[void]
     retFuture: Future[AMQPMethod]
@@ -329,7 +329,7 @@ proc newRabbitMQConn(timeout: int): RabbitMQConn =
   result.inuse = false
   result.connected = false
   result.authenticated = false
-  result.timeout = timeout
+  result.connectTimeout = timeout
   result.sock = newAsyncBufferedSocket(inBufSize = AMQP_FRAME_MAX, outBufSize = AMQP_FRAME_MAX, timeout = timeout)
   result.serverProps = nil
   result.channelMax = 0
@@ -338,24 +338,41 @@ proc newRabbitMQConn(timeout: int): RabbitMQConn =
   result.blocked = false
   result.rpcTimeout = DEFAULT_RPC_TIMEOUT
 
+proc applyOptions(conn: RabbitMQConn, adr: RMQAddress) =
+  template withOption(optname: string, body: untyped) =
+    block:
+      let opt = adr.options.getOrDefault(optname, "")
+      if opt.len > 0:
+        try:
+          let optVal {.inject.} = opt.parseInt
+          body
+        except ValueError:
+          discard
+  withOption("connection_timeout"):
+    conn.connectTimeout = optVal
+  withOption("heartbeat"):
+    # less than 5 secs is not recommended by RabbitMQ
+    if optVal in 5 .. high(uint16).int:
+      conn.heartbeat = optVal.uint16
+  withOption("frame_max"):
+    if optVal in 1 .. high(uint32).int:
+      conn.frameMax = optVal.uint32
+  withOption("channel_max"):
+    if optVal in 0 .. high(uint16).int:
+      conn.channelMax = optVal.uint16
 
 proc connect(conn: RabbitMQConn, adr: RMQAddress) {.async.} =
   if not conn.connected:
+    conn.applyOptions(adr)
     let connFut = conn.sock.connect(adr.host, adr.port)
     var success = false
-    if conn.timeout > 0:
-      success = await connFut.withTimeout(conn.timeout)
+    if conn.connectTimeout > 0:
+      success = await connFut.withTimeout(conn.connectTimeout)
     else:
       await connFut
       success = true
     if success:
       try:
-        let hbOpt = adr.options.getOrDefault("heartbeat", "")
-        if hbOpt.len > 0:
-          try:
-            conn.heartbeat = hbOpt.parseInt.uint16
-          except ValueError:
-            discard
         await needLogin(conn, adr)
       except AMQPError:
         try:
