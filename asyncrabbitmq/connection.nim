@@ -1,4 +1,4 @@
-import std/[asyncdispatch, tables, random, net, deques]
+import std/[asyncdispatch, tables, random, net, deques, times, monotimes, strutils]
 import pkg/networkutils/buffered_socket
 import ./internal/[address, frame, field, exceptions, spec, auth]
 import ./internal/methods/all
@@ -38,6 +38,7 @@ type
     blocked: bool
     rpcTimeout: int
     writeTail: Future[void]
+    lastRead: MonoTime
   
   AMQPChannel* = ref object
     connection: RabbitMQConn
@@ -83,7 +84,7 @@ proc sendMethod(conn: RabbitMQConn, meth: AMQPMethod, channel: uint16 = 0, paylo
 proc waitMethods(conn: RabbitMQConn, expectedMethods: seq[AMQPMethods]): Future[AMQPMethod] {.async.}
 proc syncRPC0(conn: RabbitMQConn, meth: AMQPMethod, expectedMethods: sink seq[AMQPMethods]): Future[AMQPMethod] {.async.}
 proc consume(conn: RabbitMQConn) {.async.}
-proc sendHeartbeats(conn: RabbitMQConn) {.async.}
+proc heartbeatLoop(conn: RabbitMQConn) {.async.}
 proc onFrame(ch: AMQPChannel, frame: Frame) {.async.}
 proc onDeliverReturn(ch: AMQPChannel) {.async.}
 proc onFlow(ch: AMQPChannel, active: bool) {.async.}
@@ -349,6 +350,12 @@ proc connect(conn: RabbitMQConn, adr: RMQAddress) {.async.} =
       success = true
     if success:
       try:
+        let hbOpt = adr.options.getOrDefault("heartbeat", "")
+        if hbOpt.len > 0:
+          try:
+            conn.heartbeat = hbOpt.parseInt.uint16
+          except ValueError:
+            discard
         await needLogin(conn, adr)
       except AMQPError:
         try:
@@ -361,10 +368,11 @@ proc connect(conn: RabbitMQConn, adr: RMQAddress) {.async.} =
           discard
         raise
       conn.connected = true
+      conn.lastRead = getMonoTime()
       conn.consumer = conn.consume
       asyncCheck conn.consumer
       if conn.heartbeat > 0:
-        conn.heartbeater = conn.sendHeartbeats()
+        conn.heartbeater = conn.heartbeatLoop()
         asyncCheck conn.heartbeater
     else:
       conn.connected = false
@@ -596,6 +604,7 @@ proc consume(conn: RabbitMQConn) {.async.} =
     except CatchableError as e:
       await conn.onServerClose(320, "Connection lost: " & e.msg)
       break
+    conn.lastRead = getMonoTime()
     if frame.channelNum == 0:
       case frame.frameType
       of ftMethod:
@@ -610,7 +619,7 @@ proc consume(conn: RabbitMQConn) {.async.} =
         if not conn.retFuture.isNil and not conn.retFuture.finished:
           conn.retFuture.complete(frame.meth)
       of ftHeartBeat:
-        discard # TODO: heartbeat!
+        discard # heartbeat is checked using conn.lastRead and it's diff
       else:
         discard
     else:
@@ -633,18 +642,24 @@ proc onBlocked(conn: RabbitMQConn, blocked: bool) =
         ch.processFlowWaiters()
 
 
-proc sendHeartbeats(conn: RabbitMQConn) {.async.} =
+proc heartbeatLoop(conn: RabbitMQConn) {.async.} =
   if conn.heartbeat == 0:
     return
-  let hbInterval = conn.heartbeat.int * 1000
+  let timeoutMs = conn.heartbeat.int * 1000
+  let sendEvery = max(timeoutMs div 2, 100)
+  let deadAfter = sendEvery * 2
   while conn.connected and conn.authenticated:
-    await sleepAsync(hbInterval)
-    if conn.connected and conn.authenticated:
-      try:
-        let frame = newHeartBeatFrame()
-        await conn.sock.encodeFrame(frame)
-      except Exception:
-        break
+    await sleepAsync(sendEvery)
+    if not (conn.connected and conn.authenticated):
+      break
+    if (getMonoTime() - conn.lastRead).inMilliseconds > deadAfter:
+      await conn.onServerClose(320, "Heartbeat timeout: no data from server for " & $deadAfter & " ms")
+      break
+    try:
+      withWriteLock(conn):
+        await conn.sock.encodeFrame(newHeartBeatFrame())
+    except CatchableError:
+      break
 
 
 # -- pvt AMQPChannel
